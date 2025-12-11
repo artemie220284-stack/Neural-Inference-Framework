@@ -9,7 +9,6 @@ ENV PATH="${PIPX_BIN_DIR}:${PATH}"
 
 # 更新系统并安装基础工具
 RUN apt-get update && apt-get install -y \
-    # C++ 开发工具链
     build-essential \
     cmake \
     ninja-build \
@@ -17,27 +16,33 @@ RUN apt-get update && apt-get install -y \
     clang-format \
     clang-tidy \
     cppcheck \
-    # 调试工具
     gdb \
     lldb \
     valgrind \
-    # 版本控制
     git \
-    # Python 环境
     python3 \
     python3-pip \
     python3-venv \
     python3-dev \
-    # pipx（关键！）
     pipx \
-    # 其他必要工具
+   libglfw3-dev \
+    libgl1-mesa-dev \
+    libx11-dev \
+    libxi-dev \
+    libxrandr-dev \
+    libxinerama-dev \
+    libxcursor-dev \
+    libopengl0 \
+    libegl1-mesa-dev \
+    libgles2-mesa-dev \
     wget \
     curl \
     sudo \
     vim \
     htop \
     openssh-server \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+   && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 # 初始化 pipx（非常重要！）
 RUN pipx ensurepath && \
