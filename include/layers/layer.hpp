@@ -16,7 +16,8 @@ public:
     
     // 加载权重
     virtual void load_weights(std::ifstream& file) = 0;
-    
+
+    virtual std::vector<Tensor> get_parameters() const { return {}; }
     // 获取层类型
     virtual LayerType type() const = 0;
     

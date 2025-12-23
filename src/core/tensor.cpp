@@ -4,7 +4,26 @@
 #include <cmath>
 #include <fstream>
 #include <functional>
+// OpenMP 支持
+
+#include <omp.h>
+
+
+// OpenBLAS 支持
+
+extern "C" {
+    // OpenBLAS的C接口
+    void sgemm_(const char* transa, const char* transb,
+                const int* m, const int* n, const int* k,
+                const float* alpha, const float* A, const int* lda,
+                const float* B, const int* ldb, const float* beta,
+                float* C, const int* ldc);
+}
+
 namespace neural {
+    static bool openmp_enabled = false;
+    static bool openblas_enabled = false;
+    static bool acceleration_initialized = false;
     // 辅助函数
         // 验证形状
         bool is_valid_shape(const Shape& shape) {
@@ -49,12 +68,45 @@ namespace neural {
             return size;
         }
 
+    // 在辅助函数后，构造函数前添加
+    // 在辅助函数后，构造函数前添加
+    static void init_acceleration_status() {
+            if (!acceleration_initialized) {
+                acceleration_initialized = true;
+
+                std::cout << "\n=== 神经网络加速状态 ===" << std::endl;
+
+                // 正确检查OpenMP
+#ifdef _OPENMP
+                openmp_enabled = true;
+                std::cout << "✓ OpenMP 已启用" << std::endl;
+                std::cout << "  最大线程数: " << omp_get_max_threads() << std::endl;
+                std::cout << "  OpenMP版本: " << _OPENMP << std::endl;
+#else
+                openmp_enabled = false;
+                std::cout << "✗ OpenMP 未启用" << std::endl;
+#endif
+
+                // 正确检查OpenBLAS
+#ifdef USE_OPENBLAS
+                openblas_enabled = true;
+                std::cout << "✓ OpenBLAS 已启用" << std::endl;
+#else
+                openblas_enabled = false;
+                std::cout << "✗ OpenBLAS 未启用" << std::endl;
+#endif
+
+                std::cout << "=========================\n" << std::endl;
+            }
+        }
     // 构造函数
     Tensor::Tensor(const Shape& shape)
         : shape_(shape), data_(compute_size(shape)) {
         NEURAL_ASSERT(is_valid_shape(shape), "Invalid shape");
         compute_strides();
+            init_acceleration_status();
     }
+
 
     Tensor::Tensor(const Shape& shape, const std::vector<DataType>& data)
         : shape_(shape), data_(data) {
@@ -62,6 +114,16 @@ namespace neural {
         NEURAL_ASSERT(data.size() == compute_size(shape),
                       "Data size does not match shape");
         compute_strides();
+
+#ifdef USE_OPENMP
+#ifdef _OPENMP
+            std::cout << "Tensor: OpenMP enabled, max threads = " << omp_get_max_threads() << std::endl;
+#endif
+#endif
+
+#ifdef USE_OPENBLAS
+            std::cout << "Tensor: OpenBLAS enabled for matrix operations" << std::endl;
+#endif
     }
 
     Tensor::Tensor(const Shape& shape, std::vector<DataType>&& data)
@@ -325,156 +387,228 @@ namespace neural {
 
 
 // 矩阵乘法
-Tensor Tensor::matmul(const Tensor& other) const {
-    NEURAL_ASSERT(ndim() == 2 && other.ndim() == 2, 
-                  "matmul requires 2D tensors");
-    NEURAL_ASSERT(shape_[1] == other.shape_[0], 
-                  "Matrix dimension mismatch");
-    
-    std::size_t m = shape_[0];
-    std::size_t n = shape_[1];
-    std::size_t p = other.shape_[1];
-    
-    Tensor result(Shape{m, p});
-    
-    for (std::size_t i = 0; i < m; ++i) {
-        for (std::size_t k = 0; k < n; ++k) {
-            DataType aik = (*this)(i, k);
-            for (std::size_t j = 0; j < p; ++j) {
-                result(i, j) += aik * other(k, j);
+    // 矩阵乘法 - 添加OpenBLAS优化
+    Tensor Tensor::matmul(const Tensor& other) const {
+            NEURAL_ASSERT(ndim() == 2 && other.ndim() == 2,
+                          "matmul requires 2D tensors");
+            NEURAL_ASSERT(shape_[1] == other.shape_[0],
+                          "Matrix dimension mismatch");
+
+            std::size_t m = shape_[0];
+            std::size_t n = shape_[1];
+            std::size_t p = other.shape_[1];
+
+            Tensor result(Shape{m, p});
+
+#ifdef USE_OPENBLAS
+            // 使用OpenBLAS的sgemm函数（单精度浮点矩阵乘法）
+            char transa = 'N';  // 不转置A
+            char transb = 'N';  // 不转置B
+            int im = static_cast<int>(m);
+            int in = static_cast<int>(n);
+            int ip = static_cast<int>(p);
+            float alpha = 1.0f;
+            float beta = 0.0f;
+
+            // 注意：我们的数据是行主序，BLAS默认是列主序
+            // 所以计算 C = A × B，但BLAS计算的是 C^T = B^T × A^T
+            // 我们需要转置一下参数
+            sgemm_(&transb, &transa,
+                   &ip, &im, &in,
+                   &alpha,
+                   other.data_.data(), &ip,  // B, ldb = p
+                   data_.data(), &in,        // A, lda = n
+                   &beta,
+                   result.data_.data(), &ip  // C, ldc = p
+            );
+
+            // 另一种实现：直接使用cblas.h（如果可用）
+            /*
+            #include <cblas.h>
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        m, p, n, 1.0f,
+                        data_.data(), n,
+                        other.data_.data(), p,
+                        0.0f, result.data_.data(), p);
+            */
+#else
+            // 原始的朴素实现 - 可以添加OpenMP优化
+            for (std::size_t i = 0; i < m; ++i) {
+                for (std::size_t k = 0; k < n; ++k) {
+                    DataType aik = (*this)(i, k);
+                    for (std::size_t j = 0; j < p; ++j) {
+                        result(i, j) += aik * other(k, j);
+                    }
+                }
             }
+#endif
+
+            return result;
         }
-    }
-    
-    return result;
-}
-
 // 逐元素运算
-Tensor Tensor::add(const Tensor& other) const {
-    NEURAL_ASSERT(shape_equal(other), "Shape mismatch for addition");
-    
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] = data_[i] + other.data_[i];
-    }
-    return result;
-}
+    Tensor Tensor::add(const Tensor& other) const {
+            NEURAL_ASSERT(shape_equal(other), "Shape mismatch for addition");
 
-Tensor Tensor::sub(const Tensor& other) const {
-    NEURAL_ASSERT(shape_equal(other), "Shape mismatch for subtraction");
-    
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] = data_[i] - other.data_[i];
-    }
-    return result;
-}
+            Tensor result(shape_);
 
-Tensor Tensor::mul(const Tensor& other) const {
-    NEURAL_ASSERT(shape_equal(other), "Shape mismatch for multiplication");
-    
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] = data_[i] * other.data_[i];
-    }
-    return result;
-}
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = data_[i] + other.data_[i];
+            }
+            return result;
+        }
 
-Tensor Tensor::div(const Tensor& other) const {
-    NEURAL_ASSERT(shape_equal(other), "Shape mismatch for division");
-    
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        // NEURAL_ASSERT(std::abs(other.data_[i]) > 1e-8, "Division by zero");
+    Tensor Tensor::sub(const Tensor& other) const {
+            NEURAL_ASSERT(shape_equal(other), "Shape mismatch for subtraction");
 
-        NEURAL_ASSERT(std::abs(other.data_[i]) > static_cast<DataType>(1e-8), "Division by zero");
-        result.data_[i] = data_[i] / other.data_[i];
-    }
-    return result;
-}
+            Tensor result(shape_);
+
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = data_[i] - other.data_[i];
+            }
+            return result;
+        }
+
+    Tensor Tensor::mul(const Tensor& other) const {
+            NEURAL_ASSERT(shape_equal(other), "Shape mismatch for multiplication");
+
+            Tensor result(shape_);
+
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = data_[i] * other.data_[i];
+            }
+            return result;
+        }
+
+    Tensor Tensor::div(const Tensor& other) const {
+            NEURAL_ASSERT(shape_equal(other), "Shape mismatch for division");
+
+            Tensor result(shape_);
+
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                NEURAL_ASSERT(std::abs(other.data_[i]) > static_cast<DataType>(1e-8), "Division by zero");
+                result.data_[i] = data_[i] / other.data_[i];
+            }
+            return result;
+        }
 
 // 标量运算
-Tensor Tensor::add_scalar(DataType scalar) const {
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] = data_[i] + scalar;
-    }
-    return result;
-}
+    // 标量运算 - 添加OpenMP并行化
+    Tensor Tensor::add_scalar(DataType scalar) const {
+            Tensor result(shape_);
 
-Tensor Tensor::mul_scalar(DataType scalar) const {
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] = data_[i] * scalar;
-    }
-    return result;
-}
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = data_[i] + scalar;
+            }
+            return result;
+        }
 
+    Tensor Tensor::mul_scalar(DataType scalar) const {
+            Tensor result(shape_);
+
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = data_[i] * scalar;
+            }
+            return result;
+        }
 // 激活函数
-Tensor Tensor::relu() const {
-    Tensor result(shape_);
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] = std::max(data_[i], DataType(0));
-    }
-    return result;
-}
+    // 激活函数 - 添加OpenMP并行化
+    Tensor Tensor::relu() const {
+            Tensor result(shape_);
 
-Tensor Tensor::softmax(int axis) const {
-    NEURAL_ASSERT(ndim() >= 1, "Tensor must have at least 1 dimension");
-    
-    if (axis == -1) axis = ndim() - 1;
-    NEURAL_ASSERT(axis >= 0 && axis < ndim(), "Invalid axis");
-    
-    // 计算最大值（数值稳定性）
-    Tensor max_vals = *this;
-    std::size_t dim_size = shape_[axis];
-    
-    // 简化实现：对整个张量做softmax
-    Tensor result(shape_);
-    DataType sum_exp = 0;
-    
-    // 计算指数和
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        // result.data_[i] = std::exp(data_[i]);
-        result.data_[i] = static_cast<DataType>(std::exp(data_[i]));
-        sum_exp += result.data_[i];
-    }
-    
-    // 归一化
-    for (std::size_t i = 0; i < data_.size(); ++i) {
-        result.data_[i] /= sum_exp;
-    }
-    
-    return result;
-}
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = std::max(data_[i], DataType(0));
+            }
+            return result;
+        }
 
+    Tensor Tensor::softmax(int axis) const {
+            NEURAL_ASSERT(ndim() >= 1, "Tensor must have at least 1 dimension");
+
+            if (axis == -1) axis = ndim() - 1;
+            NEURAL_ASSERT(axis >= 0 && axis < ndim(), "Invalid axis");
+
+            Tensor result(shape_);
+            DataType sum_exp = 0;
+
+            // 计算指数和
+#ifdef USE_OPENMP
+#pragma omp parallel for reduction(+:sum_exp)
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] = static_cast<DataType>(std::exp(data_[i]));
+                sum_exp += result.data_[i];
+            }
+
+            // 归一化
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                result.data_[i] /= sum_exp;
+            }
+
+            return result;
+        }
 // 统计
-DataType Tensor::sum() const {
-    DataType total = 0;
-    for (auto val : data_) {
-        total += val;
-    }
-    return total;
-}
+    // 统计 - 添加OpenMP并行化
+    DataType Tensor::sum() const {
+            DataType total = 0;
 
-DataType Tensor::max() const {
-    NEURAL_ASSERT(!data_.empty(), "Tensor is empty");
-    DataType max_val = data_[0];
-    for (auto val : data_) {
-        if (val > max_val) max_val = val;
-    }
-    return max_val;
-}
+#ifdef USE_OPENMP
+#pragma omp parallel for reduction(+:total)
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                total += data_[i];
+            }
+            return total;
+        }
 
-DataType Tensor::min() const {
-    NEURAL_ASSERT(!data_.empty(), "Tensor is empty");
-    DataType min_val = data_[0];
-    for (auto val : data_) {
-        if (val < min_val) min_val = val;
-    }
-    return min_val;
-}
+    DataType Tensor::max() const {
+            NEURAL_ASSERT(!data_.empty(), "Tensor is empty");
+            DataType max_val = data_[0];
 
+#ifdef USE_OPENMP
+#pragma omp parallel for reduction(max:max_val)
+#endif
+            for (std::size_t i = 1; i < data_.size(); ++i) {
+                if (data_[i] > max_val) max_val = data_[i];
+            }
+            return max_val;
+        }
+
+    DataType Tensor::min() const {
+            NEURAL_ASSERT(!data_.empty(), "Tensor is empty");
+            DataType min_val = data_[0];
+
+#ifdef USE_OPENMP
+#pragma omp parallel for reduction(min:min_val)
+#endif
+            for (std::size_t i = 1; i < data_.size(); ++i) {
+                if (data_[i] < min_val) min_val = data_[i];
+            }
+            return min_val;
+        }
 // 比较
 bool Tensor::shape_equal(const Tensor& other) const {
     if (shape_.size() != other.shape_.size()) return false;
@@ -493,33 +627,66 @@ bool Tensor::data_equal(const Tensor& other, DataType epsilon) const {
 }
 
 // 填充
-void Tensor::fill(DataType value) {
-    std::fill(data_.begin(), data_.end(), value);
-}
+    // 填充 - 添加OpenMP并行化
+    void Tensor::fill(DataType value) {
+#ifdef USE_OPENMP
+#pragma omp parallel for
+#endif
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                data_[i] = value;
+            }
+        }
 
-// 随机初始化
-void Tensor::random_normal(DataType mean, DataType stddev) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::normal_distribution<DataType> dist(mean, stddev);
-    
-    for (auto& val : data_) {
-        val = dist(gen);
-    }
-}
+    // 随机初始化 - 添加OpenMP并行化
+    void Tensor::random_normal(DataType mean, DataType stddev) {
+            std::random_device rd;
 
-Tensor& Tensor::random_uniform(DataType low, DataType high) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_real_distribution<DataType> dist(low, high);
-    
-    for (auto& val : data_) {
-        val = dist(gen);
-    }
+#ifdef USE_OPENMP
+#pragma omp parallel
+            {
+                std::mt19937 gen(rd() + omp_get_thread_num());
+                std::normal_distribution<DataType> dist(mean, stddev);
 
-        return *this;
-}
+#pragma omp for
+                for (std::size_t i = 0; i < data_.size(); ++i) {
+                    data_[i] = dist(gen);
+                }
+            }
+#else
+            std::mt19937 gen(rd());
+            std::normal_distribution<DataType> dist(mean, stddev);
 
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                data_[i] = dist(gen);
+            }
+#endif
+        }
+
+    Tensor& Tensor::random_uniform(DataType low, DataType high) {
+            std::random_device rd;
+
+#ifdef USE_OPENMP
+#pragma omp parallel
+            {
+                std::mt19937 gen(rd() + omp_get_thread_num());
+                std::uniform_real_distribution<DataType> dist(low, high);
+
+#pragma omp for
+                for (std::size_t i = 0; i < data_.size(); ++i) {
+                    data_[i] = dist(gen);
+                }
+            }
+#else
+            std::mt19937 gen(rd());
+            std::uniform_real_distribution<DataType> dist(low, high);
+
+            for (std::size_t i = 0; i < data_.size(); ++i) {
+                data_[i] = dist(gen);
+            }
+#endif
+
+            return *this;
+        }
 // 序列化
 void Tensor::save_to_file(const std::string& filename) const {
     std::ofstream file(filename, std::ios::binary);
@@ -607,5 +774,33 @@ Tensor eye(std::size_t n) {
     }
     return result;
 }
+    Tensor Tensor::load_from_stream(std::ifstream& file) {
+            // 从load_from_file复制代码，但使用传入的文件流
+            std::size_t ndim;
+            file.read(reinterpret_cast<char*>(&ndim), sizeof(ndim));
 
+            Shape shape(ndim);
+            for (std::size_t i = 0; i < ndim; ++i) {
+                file.read(reinterpret_cast<char*>(&shape[i]), sizeof(shape[i]));
+            }
+
+            std::size_t size = compute_size(shape);
+            std::vector<DataType> data(size);
+            file.read(reinterpret_cast<char*>(data.data()), size * sizeof(DataType));
+
+            return Tensor(shape, std::move(data));
+        }
+
+    void Tensor::save_to_stream(std::ofstream& file) const {
+            // 从save_to_file复制代码，但使用传入的文件流
+            std::size_t ndim = shape_.size();
+            file.write(reinterpret_cast<const char*>(&ndim), sizeof(ndim));
+
+            for (auto dim : shape_) {
+                file.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
+            }
+
+            file.write(reinterpret_cast<const char*>(data_.data()),
+                       data_.size() * sizeof(DataType));
+        }
 } // namespace neural

@@ -18,7 +18,7 @@ private:
 public:
     Sequential();
     explicit Sequential(const std::string& name);
-    
+    std::vector<Tensor> parameters() const;
     // 添加层
     void add(std::unique_ptr<Layer> layer);
     

@@ -19,7 +19,8 @@ public:
     // 从初始值列表创建
     Tensor(std::initializer_list<DataType> values);
     Tensor(std::initializer_list<std::initializer_list<DataType>> values);
-    
+    static Tensor load_from_stream(std::ifstream& file);
+    void save_to_stream(std::ofstream& file) const;
     // 拷贝/移动构造函数
     Tensor(const Tensor& other);
     Tensor(Tensor&& other) noexcept;

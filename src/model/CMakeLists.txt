@@ -3,6 +3,7 @@
 # 添加模型源文件
 set(MODEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/sequential.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cnn.cpp
 )
 
 # 添加模型头文件目录
@@ -21,7 +22,7 @@ target_include_directories(model PUBLIC
 )
 
 # 链接依赖库
-target_link_libraries(model PUBLIC core)
+target_link_libraries(model PUBLIC layers core)
 
 # 将模型源文件添加到父目录的变量中
 set(PARENT_SOURCES ${PARENT_SOURCES} ${MODEL_SOURCES} PARENT_SCOPE)

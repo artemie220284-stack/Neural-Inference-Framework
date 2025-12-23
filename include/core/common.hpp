@@ -50,7 +50,9 @@ enum class LayerType {
     SOFTMAX = 3,
     MAXPOOL = 4,
     FLATTEN = 5,
-    SIGMOID = 6
+    SIGMOID = 6,
+    BATCHNORM = 7,
+    DROPOUT = 8
 };
 
 #endif // NEURAL_COMMON_HPP

@@ -389,7 +389,7 @@ Tensor MNISTLoader::preprocess_image(const unsigned char* raw_data) {
 }
 
 MNISTData MNISTLoader::load_train(std::size_t max_samples) {
-    std::string data_dir = "../../data";
+    std::string data_dir = "../data";
     std::string train_images = FileUtils::join_path(data_dir, "train-images-idx3-ubyte");
     std::string train_labels = FileUtils::join_path(data_dir, "train-labels-idx1-ubyte");
 
@@ -402,7 +402,7 @@ MNISTData MNISTLoader::load_train(std::size_t max_samples) {
 }
 
 MNISTData MNISTLoader::load_test(std::size_t max_samples) {
-    std::string data_dir = "../../data";
+    std::string data_dir = "../data";
     std::string test_images = FileUtils::join_path(data_dir, "t10k-images-idx3-ubyte");
     std::string test_labels = FileUtils::join_path(data_dir, "t10k-labels-idx1-ubyte");
 

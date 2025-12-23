@@ -37,5 +37,13 @@ std::unique_ptr<Layer> create_layer_from_file(std::ifstream& file) {
     
     return layer;
 }
+    std::vector<Tensor> Linear::get_parameters() const {
+    std::vector<Tensor> params;
+    params.push_back(weights_);
+    if (use_bias_ && !bias_.empty()) {
+        params.push_back(bias_);
+    }
+    return params;
+}
 
 } // namespace neural
