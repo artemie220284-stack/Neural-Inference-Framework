@@ -29,9 +29,12 @@ public:
     static Tensor softmax(const Tensor& input, int axis = -1);
     static Tensor sigmoid(const Tensor& input);
     static Tensor tanh(const Tensor& input);
-    
+    Tensor backward(const Tensor& grad_output) override;
+    std::vector<Tensor> get_gradients() const override;
+    void update_parameters(const std::vector<Tensor>& deltas) override;
 private:
     LayerType activation_type_;
+    Tensor last_input_;
 };
 
 // 具体激活函数的便捷类

@@ -56,61 +56,148 @@ Tensor Pooling::forward(const Tensor& input) {
     return output;
 }
 
+// void Pooling::max_pool_forward(const Tensor& input, Tensor& output,
+//                                std::size_t batch_size, std::size_t channels,
+//                                std::size_t in_height, std::size_t in_width,
+//                                std::size_t out_height, std::size_t out_width) {
+//     for (std::size_t b = 0; b < batch_size; ++b) {
+//         for (std::size_t c = 0; c < channels; ++c) {
+//             for (std::size_t oh = 0; oh < out_height; ++oh) {
+//                 for (std::size_t ow = 0; ow < out_width; ++ow) {
+//                     DataType max_val = std::numeric_limits<DataType>::lowest();
+//                     std::size_t max_h = 0, max_w = 0;
+//
+//                     // 在池化窗口内查找最大值
+//                     for (std::size_t ph = 0; ph < pool_size_[0]; ++ph) {
+//                         for (std::size_t pw = 0; pw < pool_size_[1]; ++pw) {
+//                             std::size_t ih = oh * stride_ + ph;
+//                             std::size_t iw = ow * stride_ + pw;
+//
+//                             if (padding_ > 0) {
+//                                 // 检查是否在填充区域内
+//                                 if (ih < padding_ || ih >= in_height + padding_ ||
+//                                     iw < padding_ || iw >= in_width + padding_) {
+//                                     continue;
+//                                 }
+//                                 ih -= padding_;
+//                                 iw -= padding_;
+//                             }
+//
+//                             if (ih < in_height && iw < in_width) {
+//                                 DataType val = input(b, c, ih, iw);
+//                                 if (val > max_val) {
+//                                     max_val = val;
+//                                     max_h = ph;
+//                                     max_w = pw;
+//                                 }
+//                             }
+//                         }
+//                     }
+//
+//                     output(b, c, oh, ow) = max_val;
+//
+//                     // 保存最大值的位置（用于反向传播）
+//                     std::size_t idx = b * channels * out_height * out_width +
+//                                       c * out_height * out_width +
+//                                       oh * out_width + ow;
+//                     std::size_t max_idx = max_h * pool_size_[1] + max_w;
+//                     if (max_indices_.size() <= idx) {
+//                         max_indices_.resize(idx + 1);
+//                     }
+//                     max_indices_[idx] = max_idx;
+//                 }
+//             }
+//         }
+//     }
+// }
 void Pooling::max_pool_forward(const Tensor& input, Tensor& output,
                                std::size_t batch_size, std::size_t channels,
                                std::size_t in_height, std::size_t in_width,
                                std::size_t out_height, std::size_t out_width) {
+    // 预计算避免重复乘法
+    const std::size_t input_channel_size = in_height * in_width;
+    const std::size_t output_channel_size = out_height * out_width;
+    const std::size_t pool_size = pool_size_[0] * pool_size_[1];
+
+    // 预先计算总输出元素数，一次性分配内存
+    const std::size_t total_output_elements = batch_size * channels * out_height * out_width;
+
+    // 预先分配 max_indices_ 的内存，避免多次 resize
+    max_indices_.resize(total_output_elements);
+
+    const float* input_data = input.data();
+    float* output_data = output.data();
+
+    // 优化：按通道处理，提高缓存命中率
+    #pragma omp parallel for collapse(2) if(batch_size * channels > 16)
     for (std::size_t b = 0; b < batch_size; ++b) {
         for (std::size_t c = 0; c < channels; ++c) {
+            const std::size_t input_base = (b * channels + c) * input_channel_size;
+            const std::size_t output_base = (b * channels + c) * output_channel_size;
+
+            // 为每个输出位置预计算有效区域
             for (std::size_t oh = 0; oh < out_height; ++oh) {
+                // 预计算行起始位置
+                const std::size_t input_row_start = (oh * stride_ < padding_) ?
+                    padding_ - oh * stride_ : 0;
+                const std::size_t input_row_end = std::min(
+                    in_height,
+                    oh * stride_ + pool_size_[0] - padding_
+                );
+
                 for (std::size_t ow = 0; ow < out_width; ++ow) {
-                    DataType max_val = std::numeric_limits<DataType>::lowest();
-                    std::size_t max_h = 0, max_w = 0;
-                    
-                    // 在池化窗口内查找最大值
-                    for (std::size_t ph = 0; ph < pool_size_[0]; ++ph) {
-                        for (std::size_t pw = 0; pw < pool_size_[1]; ++pw) {
-                            std::size_t ih = oh * stride_ + ph;
-                            std::size_t iw = ow * stride_ + pw;
-                            
-                            if (padding_ > 0) {
-                                // 检查是否在填充区域内
-                                if (ih < padding_ || ih >= in_height + padding_ ||
-                                    iw < padding_ || iw >= in_width + padding_) {
-                                    continue;
-                                }
-                                ih -= padding_;
-                                iw -= padding_;
+                    // 预计算列起始位置
+                    const std::size_t input_col_start = (ow * stride_ < padding_) ?
+                        padding_ - ow * stride_ : 0;
+                    const std::size_t input_col_end = std::min(
+                        in_width,
+                        ow * stride_ + pool_size_[1] - padding_
+                    );
+
+                    // 直接计算有效区域，减少边界检查
+                    float max_val = std::numeric_limits<float>::lowest();
+                    std::size_t max_idx = 0;
+
+                    for (std::size_t ih = input_row_start; ih < input_row_end; ++ih) {
+                        const std::size_t input_row = input_base + ih * in_width;
+                        const std::size_t pool_h = ih + padding_ - oh * stride_;
+
+                        for (std::size_t iw = input_col_start; iw < input_col_end; ++iw) {
+                            const float val = input_data[input_row + iw];
+                            if (val > max_val) {
+                                max_val = val;
+                                max_idx = pool_h * pool_size_[1] + (iw + padding_ - ow * stride_);
                             }
-                            
-                            if (ih < in_height && iw < in_width) {
-                                DataType val = input(b, c, ih, iw);
-                                if (val > max_val) {
-                                    max_val = val;
-                                    max_h = ph;
-                                    max_w = pw;
+                        }
+                    }
+
+                    // 处理填充区域（如果存在）
+                    if (padding_ > 0) {
+                        // 处理顶部填充
+                        for (std::size_t ph = 0; ph < padding_ - oh * stride_; ++ph) {
+                            for (std::size_t pw = 0; pw < pool_size_[1]; ++pw) {
+                                // 填充区域值为0，但0可能不是最小值
+                                if (0.0f > max_val) {
+                                    max_val = 0.0f;
+                                    max_idx = ph * pool_size_[1] + pw;
                                 }
                             }
                         }
                     }
-                    
-                    output(b, c, oh, ow) = max_val;
-                    
-                    // 保存最大值的位置（用于反向传播）
-                    std::size_t idx = b * channels * out_height * out_width +
-                                      c * out_height * out_width +
-                                      oh * out_width + ow;
-                    std::size_t max_idx = max_h * pool_size_[1] + max_w;
-                    if (max_indices_.size() <= idx) {
-                        max_indices_.resize(idx + 1);
+
+                    output_data[output_base + oh * out_width + ow] = max_val;
+
+                    // 保存最大值位置 - 现在使用预先分配的向量
+                    std::size_t idx = output_base + oh * out_width + ow;
+                    // 安全检查：确保 idx 在范围内
+                    if (idx < max_indices_.size()) {
+                        max_indices_[idx] = max_idx;
                     }
-                    max_indices_[idx] = max_idx;
                 }
             }
         }
     }
 }
-
 void Pooling::avg_pool_forward(const Tensor& input, Tensor& output,
                                std::size_t batch_size, std::size_t channels,
                                std::size_t in_height, std::size_t in_width,
@@ -251,5 +338,129 @@ void Pooling::print_info() const {
     std::cout << "  Stride: " << stride_ << std::endl;
     std::cout << "  Padding: " << padding_ << std::endl;
 }
+// 在 pooling.cpp 末尾添加（在最后一个花括号前）：
 
+Tensor Pooling::backward(const Tensor& grad_output) {
+    // grad_output 形状: [batch, channels, out_height, out_width]
+    NEURAL_ASSERT(grad_output.ndim() == 4, "Gradient must be 4D");
+
+    std::size_t batch_size = grad_output.shape()[0];
+    std::size_t channels = grad_output.shape()[1];
+    std::size_t out_height = grad_output.shape()[2];
+    std::size_t out_width = grad_output.shape()[3];
+
+    // 获取输入形状（从前向传播保存）
+    std::size_t in_height = last_input_.shape()[2];
+    std::size_t in_width = last_input_.shape()[3];
+
+    // 创建梯度输入
+    Tensor grad_input(last_input_.shape());
+    grad_input.fill(0.0f);
+
+    if (pool_type_ == PoolType::MAX) {
+        // MaxPool反向传播：梯度只传递到最大值位置
+        for (std::size_t b = 0; b < batch_size; ++b) {
+            for (std::size_t c = 0; c < channels; ++c) {
+                for (std::size_t oh = 0; oh < out_height; ++oh) {
+                    for (std::size_t ow = 0; ow < out_width; ++ow) {
+                        std::size_t idx = b * channels * out_height * out_width +
+                                         c * out_height * out_width +
+                                         oh * out_width + ow;
+
+                        // 获取最大值的位置
+                        std::size_t max_idx = idx < max_indices_.size() ? max_indices_[idx] : 0;
+                        std::size_t max_h = max_idx / pool_size_[1];
+                        std::size_t max_w = max_idx % pool_size_[1];
+
+                        std::size_t ih = oh * stride_ + max_h;
+                        std::size_t iw = ow * stride_ + max_w;
+
+                        if (padding_ > 0) {
+                            if (ih < padding_ || ih >= in_height + padding_ ||
+                                iw < padding_ || iw >= in_width + padding_) {
+                                continue;
+                            }
+                            ih -= padding_;
+                            iw -= padding_;
+                        }
+
+                        if (ih < in_height && iw < in_width) {
+                            grad_input(b, c, ih, iw) += grad_output(b, c, oh, ow);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // AvgPool反向传播：梯度平均分配到窗口内的所有位置
+        for (std::size_t b = 0; b < batch_size; ++b) {
+            for (std::size_t c = 0; c < channels; ++c) {
+                for (std::size_t oh = 0; oh < out_height; ++oh) {
+                    for (std::size_t ow = 0; ow < out_width; ++ow) {
+                        DataType grad_val = grad_output(b, c, oh, ow);
+
+                        // 计算窗口内有效位置的数量
+                        std::size_t count = 0;
+                        for (std::size_t ph = 0; ph < pool_size_[0]; ++ph) {
+                            for (std::size_t pw = 0; pw < pool_size_[1]; ++pw) {
+                                std::size_t ih = oh * stride_ + ph;
+                                std::size_t iw = ow * stride_ + pw;
+
+                                if (padding_ > 0) {
+                                    if (ih < padding_ || ih >= in_height + padding_ ||
+                                        iw < padding_ || iw >= in_width + padding_) {
+                                        continue;
+                                    }
+                                    ih -= padding_;
+                                    iw -= padding_;
+                                }
+
+                                if (ih < in_height && iw < in_width) {
+                                    count++;
+                                }
+                            }
+                        }
+
+                        if (count > 0) {
+                            DataType avg_grad = grad_val / static_cast<DataType>(count);
+
+                            // 分配梯度
+                            for (std::size_t ph = 0; ph < pool_size_[0]; ++ph) {
+                                for (std::size_t pw = 0; pw < pool_size_[1]; ++pw) {
+                                    std::size_t ih = oh * stride_ + ph;
+                                    std::size_t iw = ow * stride_ + pw;
+
+                                    if (padding_ > 0) {
+                                        if (ih < padding_ || ih >= in_height + padding_ ||
+                                            iw < padding_ || iw >= in_width + padding_) {
+                                            continue;
+                                        }
+                                        ih -= padding_;
+                                        iw -= padding_;
+                                    }
+
+                                    if (ih < in_height && iw < in_width) {
+                                        grad_input(b, c, ih, iw) += avg_grad;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return grad_input;
+}
+
+std::vector<Tensor> Pooling::get_gradients() const {
+    // 池化层没有可学习参数
+    return {};
+}
+
+void Pooling::update_parameters(const std::vector<Tensor>& deltas) {
+    // 池化层没有可学习参数
+    // 空实现
+}
 } // namespace neural

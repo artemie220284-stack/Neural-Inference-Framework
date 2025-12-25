@@ -5,7 +5,7 @@
 #include <fstream>
 #include <functional>
 // OpenMP 支持
-
+#include <cstring>
 #include <omp.h>
 
 
@@ -388,63 +388,170 @@ namespace neural {
 
 // 矩阵乘法
     // 矩阵乘法 - 添加OpenBLAS优化
-    Tensor Tensor::matmul(const Tensor& other) const {
-            NEURAL_ASSERT(ndim() == 2 && other.ndim() == 2,
-                          "matmul requires 2D tensors");
-            NEURAL_ASSERT(shape_[1] == other.shape_[0],
-                          "Matrix dimension mismatch");
+   Tensor Tensor::matmul(const Tensor& other) const {
+    NEURAL_ASSERT(ndim() == 2 && other.ndim() == 2,
+                  "matmul requires 2D tensors");
+    NEURAL_ASSERT(shape_[1] == other.shape_[0],
+                  "Matrix dimension mismatch");
 
-            std::size_t m = shape_[0];
-            std::size_t n = shape_[1];
-            std::size_t p = other.shape_[1];
+    std::size_t m = shape_[0];
+    std::size_t n = shape_[1];
+    std::size_t p = other.shape_[1];
 
-            Tensor result(Shape{m, p});
+    Tensor result(Shape{m, p});
 
 #ifdef USE_OPENBLAS
-            // 使用OpenBLAS的sgemm函数（单精度浮点矩阵乘法）
-            char transa = 'N';  // 不转置A
-            char transb = 'N';  // 不转置B
-            int im = static_cast<int>(m);
-            int in = static_cast<int>(n);
-            int ip = static_cast<int>(p);
-            float alpha = 1.0f;
-            float beta = 0.0f;
+    // ============ OpenBLAS优化版本 ============
+    char transa = 'N';  // 不转置A
+    char transb = 'N';  // 不转置B
+    int im = static_cast<int>(m);
+    int in = static_cast<int>(n);
+    int ip = static_cast<int>(p);
+    float alpha = 1.0f;
+    float beta = 0.0f;
 
-            // 注意：我们的数据是行主序，BLAS默认是列主序
-            // 所以计算 C = A × B，但BLAS计算的是 C^T = B^T × A^T
-            // 我们需要转置一下参数
-            sgemm_(&transb, &transa,
-                   &ip, &im, &in,
-                   &alpha,
-                   other.data_.data(), &ip,  // B, ldb = p
-                   data_.data(), &in,        // A, lda = n
-                   &beta,
-                   result.data_.data(), &ip  // C, ldc = p
-            );
+    // 注意：我们的数据是行主序，BLAS默认是列主序
+    // 计算 C = A × B，BLAS计算的是 C^T = B^T × A^T
+    // 转置参数以适应列主序
+    sgemm_(&transb, &transa,
+           &ip, &im, &in,
+           &alpha,
+           other.data_.data(), &ip,  // B, ldb = p
+           data_.data(), &in,        // A, lda = n
+           &beta,
+           result.data_.data(), &ip  // C, ldc = p
+    );
 
-            // 另一种实现：直接使用cblas.h（如果可用）
-            /*
-            #include <cblas.h>
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                        m, p, n, 1.0f,
-                        data_.data(), n,
-                        other.data_.data(), p,
-                        0.0f, result.data_.data(), p);
-            */
 #else
-            // 原始的朴素实现 - 可以添加OpenMP优化
-            for (std::size_t i = 0; i < m; ++i) {
-                for (std::size_t k = 0; k < n; ++k) {
-                    DataType aik = (*this)(i, k);
-                    for (std::size_t j = 0; j < p; ++j) {
-                        result(i, j) += aik * other(k, j);
+    // ============ 无OpenBLAS优化版本 ============
+    const float* A = data_.data();
+    const float* B = other.data_.data();
+    float* C = result.data_.data();
+
+    // 智能算法选择：根据矩阵大小选择优化策略
+    const size_t total_elements = m * n * p;
+
+    if (total_elements < 4096) { // 小矩阵：朴素算法+循环展开
+        // 小矩阵直接使用朴素算法，缓存更友好
+        for (size_t i = 0; i < m; ++i) {
+            const float* Ai = A + i * n;
+            float* Ci = C + i * p;
+
+            for (size_t k = 0; k < n; ++k) {
+                float Aik = Ai[k];
+                const float* Bk = B + k * p;
+
+                if (Aik != 0.0f) { // 跳过零元素
+                    // 手动展开循环
+                    size_t j = 0;
+                    for (; j + 3 < p; j += 4) {
+                        Ci[j]   += Aik * Bk[j];
+                        Ci[j+1] += Aik * Bk[j+1];
+                        Ci[j+2] += Aik * Bk[j+2];
+                        Ci[j+3] += Aik * Bk[j+3];
+                    }
+                    // 处理剩余元素
+                    for (; j < p; ++j) {
+                        Ci[j] += Aik * Bk[j];
                     }
                 }
             }
+        }
+    }
+    else if (total_elements < 32768) { // 中等矩阵：朴素算法+OpenMP
+        // 使用OpenMP并行化外层循环
+        #pragma omp parallel for if(m > 8)
+        for (size_t i = 0; i < m; ++i) {
+            const float* Ai = A + i * n;
+            float* Ci = C + i * p;
+
+            // 清零当前行
+            std::memset(Ci, 0, p * sizeof(float));
+
+            for (size_t k = 0; k < n; ++k) {
+                float Aik = Ai[k];
+                const float* Bk = B + k * p;
+
+                if (Aik != 0.0f) {
+                    // 使用SIMD提示
+                    #pragma omp simd
+                    for (size_t j = 0; j < p; ++j) {
+                        Ci[j] += Aik * Bk[j];
+                    }
+                }
+            }
+        }
+    }
+    else { // 大矩阵：分块优化 + OpenMP
+        // 分块大小（与缓存大小匹配）
+        const size_t BLOCK_SIZE = 32; // 32x32的块
+
+        // 并行处理行块
+        #pragma omp parallel for collapse(2) schedule(dynamic) if(m * p > 16384)
+        for (size_t i_block = 0; i_block < m; i_block += BLOCK_SIZE) {
+            for (size_t j_block = 0; j_block < p; j_block += BLOCK_SIZE) {
+                size_t i_end = std::min(i_block + BLOCK_SIZE, m);
+                size_t j_end = std::min(j_block + BLOCK_SIZE, p);
+
+                // 处理当前块
+                for (size_t i = i_block; i < i_end; ++i) {
+                    const float* Ai = A + i * n;
+                    float* Ci = C + i * p;
+
+                    // 清零当前行的块区域
+                    for (size_t j = j_block; j < j_end; ++j) {
+                        Ci[j] = 0.0f;
+                    }
+
+                    // 累加所有k
+                    for (size_t k = 0; k < n; ++k) {
+                        float Aik = Ai[k];
+                        const float* Bk = B + k * p;
+
+                        if (Aik != 0.0f) {
+                            for (size_t j = j_block; j < j_end; ++j) {
+                                Ci[j] += Aik * Bk[j];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 处理剩余部分（如果分块不完全）
+        if (m % BLOCK_SIZE != 0 || p % BLOCK_SIZE != 0) {
+            // 处理剩余的行
+            for (size_t i = m - (m % BLOCK_SIZE); i < m; ++i) {
+                const float* Ai = A + i * n;
+                float* Ci = C + i * p;
+
+                for (size_t j = 0; j < p; ++j) {
+                    float sum = 0.0f;
+                    for (size_t k = 0; k < n; ++k) {
+                        sum += Ai[k] * B[k * p + j];
+                    }
+                    Ci[j] = sum;
+                }
+            }
+
+            // 处理剩余的列（对于已处理的行）
+            for (size_t i = 0; i < m - (m % BLOCK_SIZE); ++i) {
+                float* Ci = C + i * p;
+                for (size_t j = p - (p % BLOCK_SIZE); j < p; ++j) {
+                    float sum = 0.0f;
+                    const float* Ai = A + i * n;
+                    for (size_t k = 0; k < n; ++k) {
+                        sum += Ai[k] * B[k * p + j];
+                    }
+                    Ci[j] = sum;
+                }
+            }
+        }
+    }
 #endif
 
-            return result;
-        }
+    return result;
+}
 // 逐元素运算
     Tensor Tensor::add(const Tensor& other) const {
             NEURAL_ASSERT(shape_equal(other), "Shape mismatch for addition");
@@ -543,29 +650,39 @@ namespace neural {
         }
 
     Tensor Tensor::softmax(int axis) const {
-            NEURAL_ASSERT(ndim() >= 1, "Tensor must have at least 1 dimension");
 
-            if (axis == -1) axis = ndim() - 1;
-            NEURAL_ASSERT(axis >= 0 && axis < ndim(), "Invalid axis");
+            NEURAL_ASSERT(ndim() == 2, "softmax_2d requires 2D tensor");
 
+            std::size_t batch_size = shape_[0];
+            std::size_t num_classes = shape_[1];
             Tensor result(shape_);
-            DataType sum_exp = 0;
 
-            // 计算指数和
-#ifdef USE_OPENMP
-#pragma omp parallel for reduction(+:sum_exp)
-#endif
-            for (std::size_t i = 0; i < data_.size(); ++i) {
-                result.data_[i] = static_cast<DataType>(std::exp(data_[i]));
-                sum_exp += result.data_[i];
-            }
+            const DataType* input_data = data_.data();
+            DataType* output_data = result.data_.data();
 
-            // 归一化
-#ifdef USE_OPENMP
-#pragma omp parallel for
-#endif
-            for (std::size_t i = 0; i < data_.size(); ++i) {
-                result.data_[i] /= sum_exp;
+#pragma omp parallel for if(batch_size > 32)
+            for (std::size_t b = 0; b < batch_size; ++b) {
+                const DataType* row_input = &input_data[b * num_classes];
+                DataType* row_output = &output_data[b * num_classes];
+
+                // 1. 找最大值
+                DataType max_val = row_input[0];
+                for (std::size_t c = 1; c < num_classes; ++c) {
+                    if (row_input[c] > max_val) max_val = row_input[c];
+                }
+
+                // 2. 计算指数和
+                DataType sum_exp = 0.0f;
+                for (std::size_t c = 0; c < num_classes; ++c) {
+                    DataType exp_val = std::exp(row_input[c] - max_val);
+                    row_output[c] = exp_val;
+                    sum_exp += exp_val;
+                }
+
+                // 3. 归一化
+                for (std::size_t c = 0; c < num_classes; ++c) {
+                    row_output[c] /= sum_exp;
+                }
             }
 
             return result;

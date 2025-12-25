@@ -30,6 +30,9 @@ public:
     
     // 打印层信息
     virtual void print_info() const = 0;
+    virtual Tensor backward(const Tensor& grad_output) = 0;
+    virtual std::vector<Tensor> get_gradients() const = 0;
+    virtual void update_parameters(const std::vector<Tensor>& deltas) = 0;
 };
 
 // 层工厂函数（用于创建层）

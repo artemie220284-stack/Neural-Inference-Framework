@@ -56,7 +56,10 @@ public:
 
     // 创建一个简单的CNN模型示例
     static Sequential create_simple_cnn();
-    
+    Tensor backward(const Tensor& grad_output);
+    std::vector<Tensor> get_parameters() const;
+    std::vector<Tensor> get_gradients() const;
+    void update_parameters(const std::vector<Tensor>& deltas);
 private:
     // 从文件创建层（内部使用）
     std::unique_ptr<Layer> create_layer_from_file(std::ifstream& file);

@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <chrono>
-
+#include <omp.h>
 #ifdef USE_OPENBLAS
 extern "C" {
     void sgemm_(const char* transa, const char* transb,
@@ -79,91 +79,77 @@ Tensor Conv2D::im2col(const Tensor& input) const {
     const std::size_t out_width = (width + 2 * padding_ - kernel_w) / stride_ + 1;
     const std::size_t out_spatial = out_height * out_width;
 
-    // col矩阵尺寸：[(kernel_h*kernel_w*channels), (batch_size*out_height*out_width)]
+    // col矩阵尺寸
     const std::size_t col_height = kernel_size * channels;
     const std::size_t col_width = out_spatial * batch_size;
 
     Tensor col_matrix(Shape{col_height, col_width});
-    const float* input_data = input.data();
     float* col_data = col_matrix.data();
 
-    // 如果有填充，需要先填充输入
-    if (padding_ > 0) {
-        const std::size_t padded_h = height + 2 * padding_;
-        const std::size_t padded_w = width + 2 * padding_;
-        std::vector<float> padded_input(batch_size * channels * padded_h * padded_w, 0.0f);
+    // ============ 核心优化：避免填充，直接计算 ============
+    const std::size_t padded_h = height + 2 * padding_;
+    const std::size_t padded_w = width + 2 * padding_;
 
-        #ifdef _OPENMP
-        #pragma omp parallel for collapse(3) if(batch_size * channels > 4)
-        #endif
-        for (std::size_t b = 0; b < batch_size; ++b) {
-            for (std::size_t c = 0; c < channels; ++c) {
-                for (std::size_t h = 0; h < height; ++h) {
-                    const std::size_t src_offset = ((b * channels + c) * height + h) * width;
-                    const std::size_t dst_offset = ((b * channels + c) * padded_h + (h + padding_)) * padded_w + padding_;
-                    std::memcpy(&padded_input[dst_offset],
-                               &input_data[src_offset],
-                               width * sizeof(float));
-                }
-            }
+    // 预计算所有输入位置的有效范围
+    struct InputRange {
+        std::size_t h_start, h_end;
+        std::size_t w_start, w_end;
+    };
+
+    // 为每个输出位置预计算输入范围
+    std::vector<InputRange> output_ranges(out_spatial);
+    for (std::size_t oh = 0; oh < out_height; ++oh) {
+        for (std::size_t ow = 0; ow < out_width; ++ow) {
+            InputRange& range = output_ranges[oh * out_width + ow];
+            range.h_start = oh * stride_;
+            range.h_end = range.h_start + kernel_h;
+            range.w_start = ow * stride_;
+            range.w_end = range.w_start + kernel_w;
         }
+    }
 
-        input_data = padded_input.data();
+    // ============ 优化的主循环 ============
+    // 策略：以输入通道和卷积核位置为外层，连续访问内存
+    #ifdef _OPENMP
+    #pragma omp parallel for collapse(2) if(channels * kernel_size > 16)
+    #endif
+    for (std::size_t c = 0; c < channels; ++c) {
+        for (std::size_t k = 0; k < kernel_size; ++k) {
+            const std::size_t kh = k / kernel_w;
+            const std::size_t kw = k % kernel_w;
 
-        // 使用填充后的尺寸
-        const std::size_t* padded_height = &padded_h;
-        const std::size_t* padded_width = &padded_w;
+            // col矩阵的行偏移
+            const std::size_t col_row = (c * kernel_size + k) * col_width;
+            float* col_row_ptr = col_data + col_row;
 
-        // 优化的im2col主循环
-        #ifdef _OPENMP
-        #pragma omp parallel for collapse(2) if(batch_size > 1)
-        #endif
-        for (std::size_t b = 0; b < batch_size; ++b) {
-            for (std::size_t oh = 0; oh < out_height; ++oh) {
-                for (std::size_t ow = 0; ow < out_width; ++ow) {
-                    const std::size_t col_col = b * out_spatial + oh * out_width + ow;
+            // 遍历所有batch和输出位置
+            for (std::size_t b = 0; b < batch_size; ++b) {
+                // 输入基址
+                const float* input_base = input.data() +
+                                         (b * channels + c) * height * width;
 
-                    for (std::size_t c = 0; c < channels; ++c) {
-                        const std::size_t input_base = (b * channels + c) * (*padded_height * *padded_width);
+                for (std::size_t oh = 0; oh < out_height; ++oh) {
+                    const InputRange& range = output_ranges[oh * out_width];
+                    const std::size_t ih = range.h_start + kh - padding_;
 
-                        for (std::size_t kh = 0; kh < kernel_h; ++kh) {
-                            const std::size_t input_row = (oh * stride_ + kh) * *padded_width;
-                            const std::size_t col_row_base = (c * kernel_size + kh * kernel_w) * col_width;
-
-                            for (std::size_t kw = 0; kw < kernel_w; ++kw) {
-                                const std::size_t col_row = col_row_base + kw * col_width;
-                                const std::size_t input_idx = input_base + input_row + (ow * stride_ + kw);
-
-                                col_data[col_row + col_col] = input_data[input_idx];
-                            }
-                        }
+                    // 检查是否在有效范围内
+                    if (ih < 0 || ih >= height) {
+                        // 填充区域，设置为0
+                        const std::size_t col_start = b * out_spatial + oh * out_width;
+                        std::memset(col_row_ptr + col_start, 0, out_width * sizeof(float));
+                        continue;
                     }
-                }
-            }
-        }
-    } else {
-        // 无填充的情况
-        #ifdef _OPENMP
-        #pragma omp parallel for collapse(2) if(batch_size > 1)
-        #endif
-        for (std::size_t b = 0; b < batch_size; ++b) {
-            for (std::size_t oh = 0; oh < out_height; ++oh) {
-                for (std::size_t ow = 0; ow < out_width; ++ow) {
-                    const std::size_t col_col = b * out_spatial + oh * out_width + ow;
 
-                    for (std::size_t c = 0; c < channels; ++c) {
-                        const std::size_t input_base = (b * channels + c) * (height * width);
+                    for (std::size_t ow = 0; ow < out_width; ++ow) {
+                        const std::size_t iw = range.w_start + kw - padding_;
 
-                        for (std::size_t kh = 0; kh < kernel_h; ++kh) {
-                            const std::size_t input_row = (oh * stride_ + kh) * width;
-                            const std::size_t col_row_base = (c * kernel_size + kh * kernel_w) * col_width;
-
-                            for (std::size_t kw = 0; kw < kernel_w; ++kw) {
-                                const std::size_t col_row = col_row_base + kw * col_width;
-                                const std::size_t input_idx = input_base + input_row + (ow * stride_ + kw);
-
-                                col_data[col_row + col_col] = input_data[input_idx];
-                            }
+                        if (iw < 0 || iw >= width) {
+                            // 填充区域
+                            col_row_ptr[b * out_spatial + oh * out_width + ow] = 0.0f;
+                        } else {
+                            // 有效数据
+                            col_row_ptr[b * out_spatial + oh * out_width + ow] =
+                                input_base[ih * width + iw];
                         }
                     }
                 }
@@ -174,24 +160,33 @@ Tensor Conv2D::im2col(const Tensor& input) const {
     last_col_ = col_matrix;
     return col_matrix;
 }
-
 // ==================== 优化的前向传播 ====================
-Tensor Conv2D::forward(const Tensor& input) {
-    // 根据是否有OpenBLAS选择实现
-    #ifdef USE_OPENBLAS
-    return forward_optimized(input);
-    #else
-    // 小批量时使用优化版本，否则使用原版
-    if (input.shape()[0] <= 4 && kernel_shape_[0] <= 3) {
-        return forward_naive(input);
+    Tensor Conv2D::forward(const Tensor& input) {
+    NEURAL_ASSERT(input.ndim() == 4, "Conv2D input must be 4D");
+    NEURAL_ASSERT(input.shape()[1] == in_channels_, "Input channel mismatch");
+
+    // 智能算法选择（根据卷积参数）
+    if (should_use_im2col()) {
+        return forward_optimized(input);  // 使用im2col+GEMM
     } else {
-        return forward_optimized_no_blas(input);
+        return forward_optimized_no_blas(input);  // 使用优化循环
     }
-    #endif
 }
 
+    // 新增：智能算法选择函数
+    bool Conv2D::should_use_im2col() const {
+    // 经验法则：大核、多通道、大批量时使用im2col
+    size_t kernel_area = kernel_shape_[0] * kernel_shape_[1];
+    size_t channel_product = in_channels_ * out_channels_;
+
+    // 阈值可根据测试调整
+    return (kernel_area > 9) &&           // 3x3以上
+           (channel_product > 64) &&      // 通道数较多
+           (kernel_area * channel_product > 512);  // 总体计算量大
+}
 // ==================== 优化的前向传播（使用OpenBLAS） ====================
 Tensor Conv2D::forward_optimized(const Tensor& input) {
+    last_input_ = input;
     NEURAL_ASSERT(input.ndim() == 4, "Conv2D input must be 4D");
     NEURAL_ASSERT(input.shape()[1] == in_channels_, "Input channel mismatch");
 
@@ -285,6 +280,7 @@ Tensor Conv2D::forward_optimized(const Tensor& input) {
 
 // ==================== 优化的前向传播（无OpenBLAS） ====================
 Tensor Conv2D::forward_optimized_no_blas(const Tensor& input) {
+    last_input_ = input;
     NEURAL_ASSERT(input.ndim() == 4, "Conv2D input must be 4D");
     NEURAL_ASSERT(input.shape()[1] == in_channels_, "Input channel mismatch");
 
@@ -392,44 +388,78 @@ Tensor Conv2D::forward_naive(const Tensor& input) {
     // 创建输出张量
     Tensor output(output_shape);
 
-    // 简单实现：直接卷积（未优化）
+    // 提前计算参数减少重复计算
+    const std::size_t kernel_size = kernel_shape_[0] * kernel_shape_[1];
+    const std::size_t input_spatial = in_height * in_width;
+    const std::size_t output_spatial = out_height * out_width;
+
+
+    const float* input_data = input.data();
+    float* output_data = output.data();
+
+    // 一次性计算所有偏置（如果有）
+    std::vector<float> bias_add(out_channels_, 0.0f);
+    if (use_bias_) {
+        for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+            bias_add[oc] = bias_(oc);
+        }
+    }
+
+    // 优化：减少循环层数，合并维度
+    // 批量 × 输出通道 × 空间位置作为外层循环
+    #pragma omp parallel for collapse(2) if(batch_size * out_channels_ > 4)
     for (std::size_t b = 0; b < batch_size; ++b) {
         for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+            const Tensor& kernel = kernels_[oc];
+            const float* kernel_data = kernel.data();
+
+            // 预计算输出基址
+            float* output_base = &output_data[b * out_channels_ * output_spatial + oc * output_spatial];
+
             for (std::size_t oh = 0; oh < out_height; ++oh) {
                 for (std::size_t ow = 0; ow < out_width; ++ow) {
-                    DataType sum = 0.0f;
+                    std::size_t output_idx = oh * out_width + ow;
+                    float sum = bias_add[oc];  // 直接使用偏置
 
-                    // 卷积计算
+                    // 优化：预计算卷积窗口的起始位置
+                    std::size_t oh_stride = oh * stride_;
+                    std::size_t ow_stride = ow * stride_;
+
+                    // 内层循环优化：合并通道和空间维度
                     for (std::size_t ic = 0; ic < in_channels_; ++ic) {
-                        for (std::size_t kh = 0; kh < kernel_shape_[0]; ++kh) {
-                            for (std::size_t kw = 0; kw < kernel_shape_[1]; ++kw) {
-                                std::size_t ih = oh * stride_ + kh;
-                                std::size_t iw = ow * stride_ + kw;
+                        const std::size_t kernel_base = ic * kernel_size;
+                        const std::size_t input_base = (b * in_channels_ + ic) * input_spatial;
 
+                        // 使用局部变量累积，减少内存访问
+                        float channel_sum = 0.0f;
+                        for (std::size_t kh = 0; kh < kernel_shape_[0]; ++kh) {
+                            std::size_t ih = oh_stride + kh;
+                            if (padding_ > 0) {
+                                if (ih < padding_ || ih >= in_height + padding_) continue;
+                                ih -= padding_;
+                            }
+                            if (ih >= in_height) continue;
+
+                            const std::size_t kernel_row = kernel_base + kh * kernel_shape_[1];
+                            const std::size_t input_row = input_base + ih * in_width;
+
+                            for (std::size_t kw = 0; kw < kernel_shape_[1]; ++kw) {
+                                std::size_t iw = ow_stride + kw;
                                 if (padding_ > 0) {
-                                    // 在填充区域内跳过
-                                    if (ih < padding_ || ih >= in_height + padding_ ||
-                                        iw < padding_ || iw >= in_width + padding_) {
-                                        continue;
-                                    }
-                                    ih -= padding_;
+                                    if (iw < padding_ || iw >= in_width + padding_) continue;
                                     iw -= padding_;
                                 }
+                                if (iw >= in_width) continue;
 
-                                if (ih < in_height && iw < in_width) {
-                                    sum += input(b, ic, ih, iw) *
-                                           kernels_[oc](ic, kh, kw);
-                                }
+                                // 一次乘加
+                                channel_sum += input_data[input_row + iw] *
+                                              kernel_data[kernel_row + kw];
                             }
                         }
+                        sum += channel_sum;
                     }
 
-                    // 添加偏置
-                    if (use_bias_) {
-                        sum += bias_(oc);
-                    }
-
-                    output(b, oc, oh, ow) = sum;
+                    output_base[output_idx] = sum;
                 }
             }
         }
@@ -539,7 +569,7 @@ Tensor Conv2D::pad_input(const Tensor& input) const {
     return padded;
 }
 
-// 其他方法保持不变...
+
 void Conv2D::load_weights(std::ifstream& file) {
     deserialize(file);
 }
@@ -676,5 +706,382 @@ std::vector<Tensor> Conv2D::get_parameters() const {
     }
     return params;
 }
+// 在 conv2d.cpp 末尾添加（在最后一个花括号前）：
 
+Tensor Conv2D::backward(const Tensor& grad_output) {
+    NEURAL_ASSERT(!last_input_.empty(), "No forward pass performed");
+    NEURAL_ASSERT(grad_output.ndim() == 4, "Gradient must be 4D");
+
+    const std::size_t batch_size = grad_output.shape()[0];
+    const std::size_t out_channels = grad_output.shape()[1];
+    const std::size_t out_height = grad_output.shape()[2];
+    const std::size_t out_width = grad_output.shape()[3];
+
+    NEURAL_ASSERT(out_channels == out_channels_, "Output channel mismatch");
+
+    const std::size_t in_channels = in_channels_;
+    const std::size_t kernel_h = kernel_shape_[0];
+    const std::size_t kernel_w = kernel_shape_[1];
+    const std::size_t in_height = last_input_.shape()[2];
+    const std::size_t in_width = last_input_.shape()[3];
+
+    // ============ 1. 预计算所有映射关系 ============
+    // 为每个输入位置预计算所有相关卷积核偏移
+    std::vector<std::vector<LocalKernelOffset>> input_mappings(in_height * in_width);
+
+    // 一次性预计算所有有效映射
+    for (std::size_t oh = 0; oh < out_height; ++oh) {
+        for (std::size_t ow = 0; ow < out_width; ++ow) {
+            const std::size_t output_idx = oh * out_width + ow;
+            const std::size_t base_ih = oh * stride_;
+            const std::size_t base_iw = ow * stride_;
+
+            // 检查这个输出位置影响哪些输入位置
+            for (std::size_t kh = 0; kh < kernel_h; ++kh) {
+                const std::size_t ih = base_ih + kh;
+                if (ih >= in_height) continue;
+
+                for (std::size_t kw = 0; kw < kernel_w; ++kw) {
+                    const std::size_t iw = base_iw + kw;
+                    if (iw >= in_width) continue;
+
+                    const std::size_t input_idx = ih * in_width + iw;
+                    input_mappings[input_idx].push_back({kh, kw, output_idx});
+                }
+            }
+        }
+    }
+
+    // ============ 2. 初始化梯度 ============
+    Tensor grad_input(last_input_.shape());
+    grad_input.fill(0.0f);
+
+    // 预分配权重梯度张量
+    grad_kernels_.resize(out_channels_);
+    std::vector<float*> grad_kernel_ptrs(out_channels_);
+
+    const std::size_t kernel_total_size = in_channels * kernel_h * kernel_w;
+
+    for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+        grad_kernels_[oc] = Tensor(Shape{in_channels, kernel_h, kernel_w});
+        grad_kernels_[oc].fill(0.0f);
+        grad_kernel_ptrs[oc] = grad_kernels_[oc].data();
+    }
+
+    // 偏置梯度
+    Tensor grad_bias_local;
+    float* grad_bias_ptr = nullptr;
+    if (use_bias_) {
+        grad_bias_ = Tensor(Shape{out_channels_});
+        grad_bias_.fill(0.0f);
+        grad_bias_ptr = grad_bias_.data();
+    }
+
+    // ============ 3. 获取数据指针 ============
+    const std::size_t in_spatial = in_height * in_width;
+    const std::size_t out_spatial = out_height * out_width;
+
+    const float* grad_output_data = grad_output.data();
+    const float* last_input_data = last_input_.data();
+    float* grad_input_data = grad_input.data();
+
+    // ============ 4. 优化的并行计算 ============
+#ifdef _OPENMP
+    // 决定是否使用并行
+    const std::size_t total_operations = batch_size * in_channels * in_spatial * out_channels_;
+    const bool use_parallel = (total_operations > 50000);
+
+    if (use_parallel) {
+        // 获取线程数
+        const int num_threads = omp_get_max_threads();
+
+        // 线程本地存储结构
+        struct ThreadLocalData {
+            std::vector<float> grad_input_buf;
+            std::vector<std::vector<float>> grad_kernels_buf;
+            std::vector<float> grad_bias_buf;
+
+            ThreadLocalData(std::size_t grad_input_size, std::size_t out_channels,
+                          std::size_t kernel_size, bool use_bias)
+                : grad_input_buf(grad_input_size, 0.0f),
+                  grad_kernels_buf(out_channels),
+                  grad_bias_buf(use_bias ? out_channels : 0, 0.0f) {
+                for (auto& buf : grad_kernels_buf) {
+                    buf.assign(kernel_size, 0.0f);
+                }
+            }
+        };
+
+        // 预分配线程本地存储
+        std::vector<std::unique_ptr<ThreadLocalData>> thread_data(num_threads);
+
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+
+            #pragma omp single nowait
+            {
+                for (int i = 0; i < num_threads; ++i) {
+                    thread_data[i] = std::make_unique<ThreadLocalData>(
+                        grad_input.size(), out_channels_, kernel_total_size, use_bias_);
+                }
+            }
+
+            #pragma omp barrier
+
+            ThreadLocalData& local = *thread_data[tid];
+
+            // 并行处理batch
+            #pragma omp for schedule(dynamic, 1)
+            for (std::size_t b = 0; b < batch_size; ++b) {
+                // 处理每个输入位置
+                for (std::size_t input_idx = 0; input_idx < in_spatial; ++input_idx) {
+                    const auto& mappings = input_mappings[input_idx];
+                    if (mappings.empty()) continue;
+
+                    // 处理每个输入通道
+                    for (std::size_t ic = 0; ic < in_channels; ++ic) {
+                        const float input_val = last_input_data[
+                            (b * in_channels + ic) * in_spatial + input_idx];
+
+                        float grad_input_acc = 0.0f;
+
+                        // 处理所有相关的映射
+                        for (const auto& mapping : mappings) {
+                            const std::size_t oh = mapping.output_idx / out_width;
+                            const std::size_t ow = mapping.output_idx % out_width;
+
+                            // 获取梯度输出位置
+                            const std::size_t grad_output_pos =
+                                (b * out_channels_ * out_spatial) +
+                                (oh * out_width + ow);
+
+                            // 处理所有输出通道
+                            for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+                                const float grad_val = grad_output_data[
+                                    grad_output_pos + oc * out_spatial];
+
+                                if (std::abs(grad_val) > 1e-8f) {
+                                    // 获取卷积核值
+                                    const float kernel_val = kernels_[oc](
+                                        ic, mapping.kh, mapping.kw);
+
+                                    // 累积输入梯度
+                                    grad_input_acc += grad_val * kernel_val;
+
+                                    // 累积权重梯度
+                                    const std::size_t kernel_idx =
+                                        ic * kernel_h * kernel_w +
+                                        mapping.kh * kernel_w + mapping.kw;
+
+                                    local.grad_kernels_buf[oc][kernel_idx] +=
+                                        grad_val * input_val;
+
+                                    // 累积偏置梯度
+                                    if (use_bias_) {
+                                        local.grad_bias_buf[oc] += grad_val;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 存储到线程本地缓冲区
+                        if (std::abs(grad_input_acc) > 1e-8f) {
+                            local.grad_input_buf[
+                                (b * in_channels + ic) * in_spatial + input_idx] =
+                                grad_input_acc;
+                        }
+                    }
+                }
+            }
+
+            // 合并线程本地结果到全局
+            #pragma omp critical
+            {
+                // 合并输入梯度
+                for (std::size_t i = 0; i < grad_input.size(); ++i) {
+                    grad_input_data[i] += local.grad_input_buf[i];
+                }
+
+                // 合并权重梯度
+                for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+                    float* global_grad = grad_kernel_ptrs[oc];
+                    const std::vector<float>& local_grad = local.grad_kernels_buf[oc];
+
+                    for (std::size_t i = 0; i < kernel_total_size; ++i) {
+                        global_grad[i] += local_grad[i];
+                    }
+                }
+
+                // 合并偏置梯度
+                if (use_bias_) {
+                    for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+                        grad_bias_ptr[oc] += local.grad_bias_buf[oc];
+                    }
+                }
+            }
+        }
+    } else {
+        // 串行版本
+        compute_backward_serial(grad_output_data, last_input_data, grad_input_data,
+                               grad_kernel_ptrs, grad_bias_ptr,
+                               input_mappings, batch_size, in_channels,
+                               in_height, in_width, out_height, out_width);
+    }
+#else
+    // 无OpenMP的串行版本
+    compute_backward_serial(grad_output_data, last_input_data, grad_input_data,
+                           grad_kernel_ptrs, grad_bias_ptr,
+                           input_mappings, batch_size, in_channels,
+                           in_height, in_width, out_height, out_width);
+#endif
+
+    // ============ 5. 平均梯度 ============
+    const float inv_batch = 1.0f / static_cast<float>(batch_size);
+
+    // 平均权重梯度
+    for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+        float* grad_kernel = grad_kernel_ptrs[oc];
+        const std::size_t size = kernel_total_size;
+
+        // 向量化友好的循环
+        for (std::size_t i = 0; i < size; ++i) {
+            grad_kernel[i] *= inv_batch;
+        }
+    }
+
+    // 平均偏置梯度
+    if (use_bias_) {
+        for (std::size_t i = 0; i < out_channels_; ++i) {
+            grad_bias_ptr[i] *= inv_batch;
+        }
+    }
+
+    return grad_input;
+}
+
+// ============ 辅助函数实现 ============
+void Conv2D::compute_backward_serial(
+    const float* grad_output_data,
+    const float* last_input_data,
+    float* grad_input_data,
+    const std::vector<float*>& grad_kernel_ptrs,
+    float* grad_bias_ptr,
+    const std::vector<std::vector<LocalKernelOffset>>& input_mappings,
+    std::size_t batch_size,
+    std::size_t in_channels,
+    std::size_t in_height,
+    std::size_t in_width,
+    std::size_t out_height,
+    std::size_t out_width) {
+
+    const std::size_t in_spatial = in_height * in_width;
+    const std::size_t out_spatial = out_height * out_width;
+    const std::size_t kernel_h = kernel_shape_[0];
+    const std::size_t kernel_w = kernel_shape_[1];
+    const std::size_t out_channels = grad_kernel_ptrs.size();
+
+    for (std::size_t b = 0; b < batch_size; ++b) {
+        // 批量处理输入位置
+        for (std::size_t input_idx = 0; input_idx < in_spatial; ++input_idx) {
+            const auto& mappings = input_mappings[input_idx];
+            if (mappings.empty()) continue;
+
+            // 处理每个输入通道
+            for (std::size_t ic = 0; ic < in_channels; ++ic) {
+                const float input_val = last_input_data[
+                    (b * in_channels + ic) * in_spatial + input_idx];
+
+                float grad_input_acc = 0.0f;
+
+                // 处理所有相关的映射
+                for (const auto& mapping : mappings) {
+                    const std::size_t oh = mapping.output_idx / out_width;
+                    const std::size_t ow = mapping.output_idx % out_width;
+
+                    // 梯度输出位置
+                    const std::size_t grad_output_pos =
+                        (b * out_channels * out_spatial) +
+                        (oh * out_width + ow);
+
+                    // 处理输出通道
+                    for (std::size_t oc = 0; oc < out_channels; ++oc) {
+                        const float grad_val = grad_output_data[
+                            grad_output_pos + oc * out_spatial];
+
+                        if (std::abs(grad_val) > 1e-8f) {
+                            // 获取卷积核值
+                            const float kernel_val = kernels_[oc](
+                                ic, mapping.kh, mapping.kw);
+
+                            grad_input_acc += grad_val * kernel_val;
+
+                            // 更新权重梯度
+                            const std::size_t kernel_idx =
+                                ic * kernel_h * kernel_w +
+                                mapping.kh * kernel_w + mapping.kw;
+
+                            grad_kernel_ptrs[oc][kernel_idx] +=
+                                grad_val * input_val;
+
+                            // 更新偏置梯度
+                            if (use_bias_ && grad_bias_ptr) {
+                                grad_bias_ptr[oc] += grad_val;
+                            }
+                        }
+                    }
+                }
+
+                // 存储输入梯度
+                if (std::abs(grad_input_acc) > 1e-8f) {
+                    grad_input_data[
+                        (b * in_channels + ic) * in_spatial + input_idx] =
+                        grad_input_acc;
+                }
+            }
+        }
+    }
+}
+
+std::vector<Tensor> Conv2D::get_gradients() const {
+    std::vector<Tensor> grads;
+
+    // 添加权重梯度
+    for (const auto& grad_kernel : grad_kernels_) {
+        if (!grad_kernel.empty()) {
+            grads.push_back(grad_kernel);
+        }
+    }
+
+    // 添加偏置梯度
+    if (use_bias_ && !grad_bias_.empty()) {
+        grads.push_back(grad_bias_);
+    }
+
+    return grads;
+}
+
+void Conv2D::update_parameters(const std::vector<Tensor>& deltas) {
+    // 更新权重
+    std::size_t param_idx = 0;
+
+    // 更新卷积核
+    for (std::size_t oc = 0; oc < out_channels_; ++oc) {
+        if (param_idx < deltas.size()) {
+            const Tensor& delta = deltas[param_idx];
+            for (std::size_t i = 0; i < kernels_[oc].size(); ++i) {
+                kernels_[oc].data()[i] += delta.data()[i];
+            }
+            param_idx++;
+        }
+    }
+
+    // 更新偏置
+    if (use_bias_ && param_idx < deltas.size()) {
+        const Tensor& delta = deltas[param_idx];
+        for (std::size_t i = 0; i < bias_.size(); ++i) {
+            bias_.data()[i] += delta.data()[i];
+        }
+    }
+}
 } // namespace neural

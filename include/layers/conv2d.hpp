@@ -6,19 +6,25 @@
 
 namespace neural {
 
+// 前置声明结构体
+struct LocalKernelOffset {
+    std::size_t kh, kw;
+    std::size_t output_idx;
+};
+
 class Conv2D : public Layer {
 public:
     Conv2D();
-    Conv2D(std::size_t in_channels, std::size_t out_channels, 
-           std::size_t kernel_size, std::size_t stride = 1, 
+    Conv2D(std::size_t in_channels, std::size_t out_channels,
+           std::size_t kernel_size, std::size_t stride = 1,
            std::size_t padding = 0, bool use_bias = true);
     Conv2D(std::size_t in_channels, std::size_t out_channels,
            const Shape& kernel_shape, std::size_t stride = 1,
            std::size_t padding = 0, bool use_bias = true);
-    
+
     // 前向传播
     Tensor forward(const Tensor& input) override;
-    
+
     // 优化的前向传播版本
     Tensor forward_optimized(const Tensor& input);
     Tensor forward_optimized_no_blas(const Tensor& input);
@@ -52,12 +58,34 @@ public:
     Tensor pad_input(const Tensor& input) const;
     std::vector<Tensor> get_parameters() const override;
 
+    // 反向传播
+    Tensor backward(const Tensor& grad_output) override;
+    std::vector<Tensor> get_gradients() const override;
+    void update_parameters(const std::vector<Tensor>& deltas) override;
+
 private:
     void initialize_weights();
+    bool should_use_im2col() const;
 
+    // 辅助函数
+    void compute_backward_serial(
+        const float* grad_output_data,
+        const float* last_input_data,
+        float* grad_input_data,
+        const std::vector<float*>& grad_kernel_ptrs,
+        float* grad_bias_ptr,
+        const std::vector<std::vector<LocalKernelOffset>>& input_mappings,
+        std::size_t batch_size,
+        std::size_t in_channels,
+        std::size_t in_height,
+        std::size_t in_width,
+        std::size_t out_height,
+        std::size_t out_width);
+
+    // 成员变量
     std::size_t in_channels_;
     std::size_t out_channels_;
-    Shape kernel_shape_;  // [kernel_h, kernel_w] 或 [kernel_h, kernel_w, in_channels, out_channels]
+    Shape kernel_shape_;  // [kernel_h, kernel_w]
     std::size_t stride_;
     std::size_t padding_;
     bool use_bias_;
@@ -65,9 +93,13 @@ private:
     std::vector<Tensor> kernels_;  // 每个输出通道一个kernel [out_channels][in_channels][kernel_h][kernel_w]
     Tensor bias_;  // 形状: [out_channels]
 
-    // 缓存用于反向传播（虽然推理不需要，但保留结构）
+    // 缓存用于反向传播
     mutable Tensor last_input_;
     mutable Tensor last_col_;
+
+    // 梯度成员
+    mutable std::vector<Tensor> grad_kernels_;
+    mutable Tensor grad_bias_;
 };
 
 } // namespace neural

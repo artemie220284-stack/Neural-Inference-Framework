@@ -37,6 +37,9 @@ public:
     std::size_t stride() const { return stride_; }
     std::size_t padding() const { return padding_; }
     Shape compute_output_shape(const Shape& input_shape) const;
+    Tensor backward(const Tensor& grad_output) override;
+    std::vector<Tensor> get_gradients() const override;
+    void update_parameters(const std::vector<Tensor>& deltas) override;
 private:
 
     Tensor pad_input(const Tensor& input) const;

@@ -71,5 +71,18 @@ namespace neural {
             std::cout << "  Output size: " << output_size << std::endl;
         }
     }
+    Tensor Flatten::backward(const Tensor& grad_output) {
+        // 展平的反向传播：将梯度reshape回输入形状
+        NEURAL_ASSERT(!input_shape_.empty(), "No input shape saved for backward");
+        return grad_output.reshape(input_shape_);
+    }
 
+    std::vector<Tensor> Flatten::get_gradients() const {
+        // 展平层没有参数，所以返回空向量
+        return {};
+    }
+
+    void Flatten::update_parameters(const std::vector<Tensor>& deltas) {
+        // 展平层没有参数需要更新
+    }
 } // namespace neural

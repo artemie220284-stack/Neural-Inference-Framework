@@ -3,25 +3,34 @@
 #include "../../include/layers/conv2d.hpp"
 #include "../../include/layers/activation.hpp"
 #include "../../include/layers/pooling.hpp"
+#include "../../include/layers/batchnorm.hpp"
+#include "../../include/layers/flatten.hpp"
 
 namespace neural {
 
-std::unique_ptr<Layer> create_layer(LayerType type) {
-    switch (type) {
-        case LayerType::LINEAR:
-            return std::make_unique<Linear>();
-        case LayerType::CONV2D:
-            return std::make_unique<Conv2D>();
-        case LayerType::RELU:
-            return std::make_unique<ReLU>();
-        case LayerType::SOFTMAX:
-            return std::make_unique<Softmax>();
-        case LayerType::MAXPOOL:
-            return std::make_unique<MaxPool2D>();
-        default:
-            throw NeuralException("Unknown layer type");
+    std::unique_ptr<Layer> create_layer(LayerType type) {
+        switch (type) {
+            case LayerType::LINEAR:
+                return std::make_unique<Linear>();
+            case LayerType::CONV2D:
+                return std::make_unique<Conv2D>();
+            case LayerType::RELU:
+                return std::make_unique<ReLU>();
+            case LayerType::SOFTMAX:
+                return std::make_unique<Softmax>();
+            case LayerType::MAXPOOL: {
+                auto pool = std::make_unique<MaxPool2D>();
+                // 可以在这里设置优化参数
+                return pool;
+            }
+            case LayerType::BATCHNORM:
+                return std::make_unique<BatchNorm>();
+            case LayerType::FLATTEN:
+                return std::make_unique<Flatten>();
+            default:
+                throw NeuralException("Unknown layer type");
+        }
     }
-}
 
 std::unique_ptr<Layer> create_layer_from_file(std::ifstream& file) {
     // 读取层类型

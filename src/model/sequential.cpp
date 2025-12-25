@@ -195,5 +195,55 @@ std::unique_ptr<Layer> Sequential::create_layer_from_file(std::ifstream& file) {
     }
     return params;
 }
+    // 在sequential.cpp末尾添加
+
+    Tensor Sequential::backward(const Tensor& grad_output) {
+    Tensor grad = grad_output;
+
+    // 反向遍历所有层
+    for (auto it = layers_.rbegin(); it != layers_.rend(); ++it) {
+        grad = (*it)->backward(grad);
+    }
+
+    return grad;
+}
+
+    std::vector<Tensor> Sequential::get_parameters() const {
+    std::vector<Tensor> params;
+    for (const auto& layer : layers_) {
+        auto layer_params = layer->get_parameters();
+        params.insert(params.end(), layer_params.begin(), layer_params.end());
+    }
+    return params;
+}
+
+    std::vector<Tensor> Sequential::get_gradients() const {
+    std::vector<Tensor> grads;
+    for (const auto& layer : layers_) {
+        auto layer_grads = layer->get_gradients();
+        grads.insert(grads.end(), layer_grads.begin(), layer_grads.end());
+    }
+    return grads;
+}
+
+    void Sequential::update_parameters(const std::vector<Tensor>& deltas) {
+    size_t idx = 0;
+    for (auto& layer : layers_) {
+        auto layer_params = layer->get_parameters();
+        size_t num_params = layer_params.size();
+
+        if (num_params > 0) {
+            std::vector<Tensor> layer_deltas;
+            for (size_t i = 0; i < num_params; ++i) {
+                if (idx < deltas.size()) {
+                    layer_deltas.push_back(deltas[idx++]);
+                }
+            }
+            if (!layer_deltas.empty()) {
+                layer->update_parameters(layer_deltas);
+            }
+        }
+    }
+}
 
 } // namespace neural

@@ -24,6 +24,10 @@ namespace neural {
         std::string name() const override { return "Flatten"; }
         void print_info() const override;
 
+        Tensor backward(const Tensor& grad_output) override;
+        std::vector<Tensor> get_gradients() const override;
+        void update_parameters(const std::vector<Tensor>& deltas) override;
+
     private:
         Shape input_shape_;  // 缓存输入形状用于打印信息
     };

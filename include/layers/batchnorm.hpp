@@ -30,21 +30,32 @@ namespace neural {
         // 属性
         std::size_t num_features() const { return num_features_; }
         std::vector<Tensor> get_parameters() const override;
+        Tensor backward(const Tensor& grad_output) override;
+        std::vector<Tensor> get_gradients() const override;
+        void update_parameters(const std::vector<Tensor>& deltas) override;
     private:
         void initialize_parameters();
-
-    private:
         std::size_t num_features_;
         double eps_;
-        bool track_running_stats_;  // 推理时使用running statistics
+        bool track_running_stats_;
 
         // 可学习参数
-        Tensor gamma_;      // 缩放参数
-        Tensor beta_;       // 平移参数
+        Tensor gamma_;
+        Tensor beta_;
 
-        // 运行统计量（在训练中更新，推理中使用）
+        // 运行统计量
         Tensor running_mean_;
         Tensor running_var_;
+
+        // 反向传播需要的缓存
+        Tensor last_input_;        // 前向传播的输入
+        Tensor last_x_norm_;       // 归一化后的值 (x - mean) / sqrt(var + eps)
+        DataType last_batch_size_; // 批大小（用于反向传播）
+
+        // 梯度
+        Tensor grad_gamma_;
+        Tensor grad_beta_;
+
     };
 
 } // namespace neural

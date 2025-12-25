@@ -52,6 +52,24 @@ namespace neural {
 
         // 创建MNIST分类CNN
         static CNN create_mnist_cnn();
+        Tensor backward(const Tensor& grad_output) {
+            return sequential_->backward(grad_output);
+        }
+
+        // 获取参数
+        std::vector<Tensor> get_parameters() const {
+            return sequential_->get_parameters();
+        }
+
+        // 获取梯度
+        std::vector<Tensor> get_gradients() const {
+            return sequential_->get_gradients();
+        }
+
+        // 更新参数
+        void update_parameters(const std::vector<Tensor>& parameters) {
+            sequential_->update_parameters(parameters);
+        }
 
     private:
         void build_network();

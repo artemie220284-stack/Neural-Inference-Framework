@@ -42,17 +42,27 @@ namespace neural {
         std::size_t out_features() const { return out_features_; }
         bool has_bias() const { return use_bias_; }
         std::vector<Tensor> get_parameters() const override;
+        // 需要添加的反向传播方法
+        Tensor backward(const Tensor& grad_output) override;
+        std::vector<Tensor> get_gradients() const override;
+        void update_parameters(const std::vector<Tensor>& deltas) override;
+
+        // 保存输入用于反向传播
+        void set_last_input(const Tensor& input) { last_input_ = input; }
 
     private:
         void initialize_weights();
 
-    private:
         std::size_t in_features_;
         std::size_t out_features_;
         bool use_bias_;
 
         Tensor weights_;  // 形状: [out_features, in_features]
         Tensor bias_;     // 形状: [out_features]
+        // 添加这些成员用于反向传播
+        Tensor last_input_;     // 保存前向传播的输入
+        Tensor grad_weights_;   // 权重梯度
+        Tensor grad_bias_;      // 偏置梯度
     };
 
 } // namespace neural
